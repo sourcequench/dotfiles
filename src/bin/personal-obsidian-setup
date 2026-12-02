@@ -57,6 +57,8 @@ if [ -d "$script_dir/../obsidian" ]; then
     src_obsidian="$script_dir/../obsidian"
 elif [ -d "$HOME/.local/share/personal-dotfiles/src/obsidian" ]; then
     src_obsidian="$HOME/.local/share/personal-dotfiles/src/obsidian"
+elif [ -d "$HOME/md/dotfiles/src/obsidian" ]; then
+    src_obsidian="$HOME/md/dotfiles/src/obsidian"
 fi
 
 # 3. Deploy app.json with userIgnoreFilters to prevent vault bloat
@@ -239,6 +241,9 @@ cur['serviceType'] = 'webdav'
 cur['syncConfigDir'] = True
 cur['agreeToUseSyncV3'] = True
 cur['ignorePaths'] = tmpl.get('ignorePaths', [])
+cur['onlyAllowPaths'] = tmpl.get('onlyAllowPaths', [])
+cur['skipSizeLargerThan'] = tmpl.get('skipSizeLargerThan', 50000000)
+cur['concurrency'] = tmpl.get('concurrency', 3)
 with open('$data_json', 'w') as f:
     json.dump(cur, f, indent=2)
 " 2>/dev/null || true

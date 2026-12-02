@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Trigger Obsidian Remotely Save sync from any shell via the Obsidian CLI socket."""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+def find_socket() -> str:
+    """Return the path to Obsidian's CLI Unix domain socket."""
+    candidates = []
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    candidates.append(os.path.join(runtime_dir, ".obsidian-cli.sock"))
+    candidates.append(os.path.expanduser("~/.obsidian-cli.sock"))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[0]
+
+
+def obsidian_call(sock_path: str, argv: list[str], timeout: float = 10.0) -> str:
+    """Send a CLI command over Obsidian's Unix socket and return stdout text."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot connect to Obsidian CLI socket {sock_path}: {exc}") from exc
+
+    payload = json.dumps({"argv": argv, "tty": False, "cwd": os.getcwd()}) + "\n"
+    sock.sendall(payload.encode("utf-8"))
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        sock.close()
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def parse_eval_bool(output: str) -> bool:
+    """Parse boolean output from `obsidian eval` (e.g. '=> true')."""
+    text = output.strip()
+    if text.startswith("=>"):
+        text = text[2:].strip()
+    return text == "true"
+
+
+def check_ready(sock_path: str, vault: str) -> tuple[bool, bool, bool]:
+    """Return (plugins_enabled, remotely_save_loaded, sync_command_registered)."""
+    enabled_raw = obsidian_call(sock_path, [f"vault={vault}", "eval", "code=String(app.plugins.isEnabled())"])
+    loaded_raw = obsidian_call(
+        sock_path,
+        [f"vault={vault}", "eval", "code=String(Boolean(app.plugins.plugins['remotely-save']))"],
+    )
+    cmds_raw = obsidian_call(sock_path, [f"vault={vault}", "commands", "filter=remotely-save"])
+    has_cmd = "remotely-save:start-sync" in cmds_raw.splitlines()
+    return parse_eval_bool(enabled_raw), parse_eval_bool(loaded_raw), has_cmd
+
+
+def trigger_local(sock_path: str, vault: str, dry_run: bool) -> int:
+    """Verify Remotely Save is ready and trigger sync on the local Obsidian instance."""
+    try:
+        enabled, loaded, has_cmd = check_ready(sock_path, vault)
+    except RuntimeError as exc:
+        print(f"obsidian-sync: {exc}", file=sys.stderr)
+        print("Ensure Obsidian (or obsidian.service on server) is running.", file=sys.stderr)
+        return 1
+
+    if not enabled:
+        print(
+            f"obsidian-sync: Community plugins (Restricted Mode) are disabled in vault '{vault}'.",
+            file=sys.stderr,
+        )
+        print("Run `personal-obsidian-setup` or enable Community plugins in Obsidian.", file=sys.stderr)
+        return 1
+
+    if not loaded or not has_cmd:
+        print(
+            f"obsidian-sync: remotely-save plugin/command is not ready in vault '{vault}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    cmd_id = "remotely-save:start-sync-dry-run" if dry_run else "remotely-save:start-sync"
+    output = obsidian_call(sock_path, [f"vault={vault}", "command", f"id={cmd_id}"])
+    if output.strip():
+        print(output.strip())
+    host = socket.gethostname()
+    mode = "dry-run sync" if dry_run else "sync"
+    print(f"Triggered Obsidian Remotely Save {mode} on {host} (vault: {vault}).")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="obsidian-sync",
+        description="Trigger Obsidian Remotely Save sync from the shell without launching Electron.",
+    )
+    parser.add_argument("--vault", default="md", help="Target Obsidian vault name (default: md)")
+    parser.add_argument("--status", action="store_true", help="Check Obsidian socket and Remotely Save readiness")
+    parser.add_argument("--dry-run", action="store_true", help="Run remotely-save:start-sync-dry-run")
+    parser.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Trigger local sync, wait, then also trigger obsidian-sync on server via SSH",
+    )
+    parser.add_argument(
+        "--wait",
+        type=int,
+        default=8,
+        help="Seconds to wait before triggering server sync when using --all (default: 8)",
+    )
+    args = parser.parse_args()
+
+    sock_path = find_socket()
+    if args.status:
+        try:
+            enabled, loaded, has_cmd = check_ready(sock_path, args.vault)
+        except RuntimeError as exc:
+            print(f"obsidian-sync: {exc}", file=sys.stderr)
+            return 1
+        host = socket.gethostname()
+        print(
+            f"host={host} socket={sock_path} vault={args.vault} "
+            f"plugins_enabled={enabled} remotely_save_loaded={loaded} start_sync_ready={has_cmd}"
+        )
+        return 0 if (enabled and loaded and has_cmd) else 1
+
+    rc = trigger_local(sock_path, args.vault, args.dry_run)
+    if rc != 0:
+        return rc
+
+    if args.all:
+        host = socket.gethostname()
+        if host != "server":
+            if args.wait > 0:
+                time.sleep(args.wait)
+            ssh_cmd = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "server",
+                "~/.local/bin/obsidian-sync",
+                "--vault",
+                args.vault,
+            ]
+            if args.dry_run:
+                ssh_cmd.append("--dry-run")
+            res = subprocess.run(ssh_cmd)
+            if res.returncode != 0:
+                return res.returncode
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
