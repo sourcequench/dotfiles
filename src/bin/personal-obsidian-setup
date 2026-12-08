@@ -238,12 +238,13 @@ cur_wd['depth'] = 'manual_1'
 if '$password':
     cur_wd['password'] = '$password'
 cur['serviceType'] = 'webdav'
-cur['syncConfigDir'] = True
+cur['syncConfigDir'] = False
 cur['agreeToUseSyncV3'] = True
 cur['ignorePaths'] = tmpl.get('ignorePaths', [])
 cur['onlyAllowPaths'] = tmpl.get('onlyAllowPaths', [])
 cur['skipSizeLargerThan'] = tmpl.get('skipSizeLargerThan', 50000000)
 cur['concurrency'] = tmpl.get('concurrency', 3)
+cur['autoRunEveryMilliseconds'] = tmpl.get('autoRunEveryMilliseconds', 300000)
 with open('$data_json', 'w') as f:
     json.dump(cur, f, indent=2)
 " 2>/dev/null || true

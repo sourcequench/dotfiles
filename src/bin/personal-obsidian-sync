@@ -22,7 +22,7 @@ def find_socket() -> str:
     return candidates[0]
 
 
-def obsidian_call(sock_path: str, argv: list[str], timeout: float = 10.0) -> str:
+def obsidian_call(sock_path: str, argv: list[str], timeout: float = 20.0) -> str:
     """Send a CLI command over Obsidian's Unix socket and return stdout text."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
