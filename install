@@ -138,8 +138,11 @@ install -m 0755 "$source_dir/bin/personal-obsidian-sync" "$HOME/.local/bin/perso
 ln -sf "$HOME/.local/bin/personal-obsidian-sync" "$HOME/.local/bin/obsidian-sync"
 install -m 0755 "$source_dir/bin/personal-copy-url" "$HOME/.local/bin/personal-copy-url"
 ln -sf "$HOME/.local/bin/personal-copy-url" "$HOME/.local/bin/copy-url"
+install -m 0755 "$source_dir/bin/personal-obsidian-sync-check" "$HOME/.local/bin/personal-obsidian-sync-check"
 install -m 0755 "$source_dir/bin/personal-obsidian-setup" "$HOME/.local/bin/personal-obsidian-setup"
 install -m 0644 "$source_dir/systemd/user/obsidian.service" "$HOME/.config/systemd/user/obsidian.service"
+install -m 0644 "$source_dir/systemd/user/obsidian-sync-check.service" "$HOME/.config/systemd/user/obsidian-sync-check.service"
+install -m 0644 "$source_dir/systemd/user/obsidian-sync-check.timer" "$HOME/.config/systemd/user/obsidian-sync-check.timer"
 helium_desktop="$HOME/.local/share/applications/helium.desktop"
 if [ -f "$helium_desktop" ] && [ -f /usr/share/applications/helium.desktop ] && \
         grep -q "^Exec=$HOME/.local/bin/personal-helium" "$helium_desktop"; then
@@ -169,8 +172,10 @@ printf 'include ~/.config/personal-dotfiles/sway.conf\n' > "$HOME/.config/sway/c
 systemctl --user daemon-reload 2>/dev/null || true
 if [ "$(hostname)" = "server" ]; then
     systemctl --user enable --now obsidian.service 2>/dev/null || true
+    systemctl --user enable --now obsidian-sync-check.timer 2>/dev/null || true
 else
     systemctl --user disable --now obsidian.service 2>/dev/null || true
+    systemctl --user disable --now obsidian-sync-check.timer 2>/dev/null || true
     pkill -u "$(id -u)" -f "[o]zone-platform=headless" 2>/dev/null || true
     rm -f "$HOME/.config/obsidian/Singleton*"
 fi

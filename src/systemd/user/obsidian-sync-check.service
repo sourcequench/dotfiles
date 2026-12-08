@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily End-to-End Obsidian WebDAV Sync Canary Check
+After=network-online.target obsidian.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1000
+ExecStart=%h/.local/bin/personal-obsidian-sync-check

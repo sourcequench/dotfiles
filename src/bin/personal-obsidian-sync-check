@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Daily end-to-end Obsidian WebDAV sync canary check with ntfy failure alerts."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime, timezone
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+REQUIRED_OBSIDIAN_FILES = [
+    ".obsidian/app.json",
+    ".obsidian/community-plugins.json",
+    ".obsidian/core-plugins.json",
+    ".obsidian/plugins/remotely-save/data.json",
+    ".obsidian/plugins/remotely-save/main.js",
+    ".obsidian/plugins/remotely-save/manifest.json",
+    ".obsidian/plugins/remotely-save/styles.css",
+]
+
+LOG_PATH = os.path.expanduser("~/.local/state/personal-dotfiles/obsidian-sync-check.log")
+
+
+def load_ntfy_env(path: str) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from an ntfy environment file."""
+    cfg: dict[str, str] = {}
+    with open(os.path.expanduser(path), "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            cfg[key.strip()] = value.strip().strip('"').strip("'")
+    return cfg
+
+
+def send_ntfy(
+    ntfy_cfg: dict[str, str],
+    title: str,
+    body: str,
+    priority: str = "high",
+    tags: str = "warning,rotating_light",
+) -> tuple[bool, str]:
+    """Send a notification to the configured ntfy endpoint without logging secrets."""
+    url = ntfy_cfg.get("NTFY_URL", "").strip()
+    user = ntfy_cfg.get("NTFY_USER", "").strip()
+    password = ntfy_cfg.get("NTFY_PASSWORD", "")
+    if not url:
+        return False, "Missing NTFY_URL in ntfy.env"
+
+    headers: dict[str, str] = {
+        "Title": title,
+        "Priority": priority,
+        "Tags": tags,
+        "Content-Type": "text/plain; charset=utf-8",
+    }
+    if user or password:
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+
+    req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}: {exc.reason}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _validate_vault_config(vault_dir: str) -> tuple[bool, list[str], dict[str, str]]:
+    """Validate required .obsidian files and remotely-save settings under vault_dir."""
+    errors: list[str] = []
+    root = os.path.expanduser(vault_dir)
+    for rel in REQUIRED_OBSIDIAN_FILES:
+        full = os.path.join(root, rel)
+        if not os.path.isfile(full):
+            errors.append(f"missing {rel}")
+
+    webdav_cfg: dict[str, str] = {}
+    data_path = os.path.join(root, ".obsidian/plugins/remotely-save/data.json")
+    if os.path.isfile(data_path):
+        try:
+            with open(data_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if data.get("syncConfigDir") is not False:
+                errors.append(f"syncConfigDir={data.get('syncConfigDir')!r} (expected False)")
+            wd = data.get("webdav") or {}
+            address = str(wd.get("address") or "").strip()
+            username = str(wd.get("username") or "").strip()
+            password = str(wd.get("password") or "")
+            if not address:
+                errors.append("webdav.address is empty")
+            if not username:
+                errors.append("webdav.username is empty")
+            if not password:
+                errors.append("webdav.password is empty")
+            webdav_cfg = {
+                "address": address,
+                "username": username,
+                "password": password,
+                "remoteBaseDir": str(wd.get("remoteBaseDir") or "").strip(),
+            }
+        except Exception as exc:
+            errors.append(f"failed reading remotely-save data.json: {exc}")
+
+    return len(errors) == 0, errors, webdav_cfg
+
+
+def check_obsidian_config_local(vault_dir: str) -> tuple[bool, list[str], dict[str, str]]:
+    """Check local Obsidian vault config and WebDAV credentials."""
+    return _validate_vault_config(vault_dir)
+
+
+def check_obsidian_config_remote(peer_host: str, peer_vault_dir: str) -> tuple[bool, list[str]]:
+    """Check remote peer Obsidian vault config over SSH without printing secrets."""
+    remote_code = (
+        "import json, os, sys; "
+        f"root = os.path.expanduser({peer_vault_dir!r}); "
+        f"req = {REQUIRED_OBSIDIAN_FILES!r}; "
+        "errs = [f'missing {r}' for r in req if not os.path.isfile(os.path.join(root, r))]; "
+        "dp = os.path.join(root, '.obsidian/plugins/remotely-save/data.json'); "
+        "\nif os.path.isfile(dp):\n"
+        "  d = json.load(open(dp));\n"
+        "  wd = d.get('webdav') or {};\n"
+        "  errs += [f'syncConfigDir={d.get(\"syncConfigDir\")!r}'] if d.get('syncConfigDir') is not False else [];\n"
+        "  errs += ['missing webdav creds'] if not (wd.get('address') and wd.get('username') and wd.get('password')) else [];\n"
+        "print(json.dumps(errs))"
+    )
+    try:
+        res = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                f"ryan@{peer_host}",
+                "python3",
+                "-c",
+                remote_code,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except Exception as exc:
+        return False, [f"ssh error checking {peer_host}: {exc}"]
+
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+        return False, [f"ssh check failed on {peer_host}: {detail}"]
+
+    try:
+        errs = json.loads(res.stdout.strip())
+    except Exception as exc:
+        return False, [f"invalid JSON from {peer_host}: {exc} ({res.stdout.strip()})"]
+    return len(errs) == 0, [f"{peer_host}: {e}" for e in errs]
+
+
+def _query_local_status_bar(vault_name: str) -> str:
+    """Query local Obsidian CLI socket for Remotely Save status bar text."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sock_path = os.path.join(runtime_dir, ".obsidian-cli.sock")
+    code = (
+        "JSON.stringify(Array.from(document.querySelectorAll('.status-bar-item'))"
+        ".map(e => e.textContent).filter(t => /sync/i.test(t)))"
+    )
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(15)
+    try:
+        sock.connect(sock_path)
+        payload = json.dumps({"argv": [f"vault={vault_name}", "eval", f"code={code}"], "tty": False, "cwd": "/tmp"}) + "\n"
+        sock.sendall(payload.encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", "replace").strip()
+    finally:
+        sock.close()
+
+
+def get_status_summary(vault_name: str, peer_host: str | None = None) -> str:
+    """Best-effort readiness and status bar summary for diagnostics."""
+    parts: list[str] = []
+    cmd_prefix = (
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"ryan@{peer_host}"]
+        if peer_host
+        else []
+    )
+    label = peer_host or "server"
+    try:
+        st = subprocess.run(
+            cmd_prefix + [os.path.expanduser("~/.local/bin/obsidian-sync"), "--status", "--vault", vault_name],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        parts.append(f"{label} status(rc={st.returncode}): {(st.stdout or st.stderr).strip()}")
+    except Exception as exc:
+        parts.append(f"{label} status err: {exc}")
+
+    try:
+        if peer_host:
+            py = (
+                "import json,os,socket;"
+                "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(15);"
+                "s.connect(os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}','.obsidian-cli.sock'));"
+                f"s.sendall((json.dumps({{'argv':['vault={vault_name}','eval',\"code=JSON.stringify(Array.from(document.querySelectorAll('.status-bar-item')).map(e=>e.textContent).filter(t=>/sync/i.test(t)))\"],'tty':False,'cwd':'/tmp'}})+'\\n').encode());"
+                "out=b'';\nwhile True:\n c=s.recv(4096);\n if not c: break\n out+=c\nprint(out.decode('utf-8','replace').strip())"
+            )
+            sb = subprocess.run(
+                cmd_prefix + ["python3", "-c", py],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            sb_text = (sb.stdout or sb.stderr).strip()
+        else:
+            sb_text = _query_local_status_bar(vault_name)
+        parts.append(f"{label} statusBar: {sb_text}")
+    except Exception as exc:
+        parts.append(f"{label} statusBar err: {exc}")
+
+    return "; ".join(parts)
+
+
+def webdav_get(webdav_cfg: dict[str, str], rel_url_path: str) -> tuple[int, str]:
+    """Fetch a file from WebDAV over HTTPS using Basic Auth."""
+    base = webdav_cfg["address"].rstrip("/")
+    remote_base = webdav_cfg.get("remoteBaseDir", "").strip("/")
+    prefix = f"/{remote_base}" if remote_base else ""
+    url = f"{base}{prefix}/{rel_url_path.lstrip('/')}"
+    token = base64.b64encode(
+        f"{webdav_cfg['username']}:{webdav_cfg['password']}".encode("utf-8")
+    ).decode("ascii")
+    req = urllib.request.Request(url, headers={"Authorization": f"Basic {token}"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except Exception:
+        return 0, ""
+
+
+def append_log(line: str) -> None:
+    """Append a timestamped log line to LOG_PATH."""
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(LOG_PATH, "a", encoding="utf-8") as handle:
+        handle.write(f"{ts} {line}\n")
+
+
+def run_canary_check(args: argparse.Namespace) -> int:
+    """Execute the end-to-end automatic sync canary check."""
+    vault_dir = os.path.abspath(os.path.expanduser(args.vault_dir))
+    vault_name = os.path.basename(vault_dir)
+    failures: list[str] = []
+
+    local_ok, local_errs, webdav_cfg = check_obsidian_config_local(vault_dir)
+    if not local_ok:
+        failures.extend([f"pre-check server: {e}" for e in local_errs])
+
+    peer_ok, peer_errs = check_obsidian_config_remote(args.peer_host, args.peer_vault_dir)
+    if not peer_ok:
+        failures.extend([f"pre-check {e}" for e in peer_errs])
+
+    if not webdav_cfg.get("address") or not webdav_cfg.get("password"):
+        failures.append("cannot proceed without valid WebDAV credentials on server")
+
+    upload_s: float | None = None
+    download_s: float | None = None
+    now_utc = datetime.now(timezone.utc)
+    token = f"canary-{now_utc.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(4)}"
+
+    if not failures:
+        canary_path = os.path.join(vault_dir, args.canary_relpath.lstrip("/"))
+        os.makedirs(os.path.dirname(canary_path), exist_ok=True)
+        body = (
+            f"# Obsidian Sync Canary\n\n"
+            f"- token: `{token}`\n"
+            f"- created_utc: `{now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}`\n"
+            f"- source_host: `{socket.gethostname()}`\n"
+        )
+        with open(canary_path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+
+        remote_rel = f"{vault_name}/{args.canary_relpath.lstrip('/')}"
+        t_start = time.monotonic()
+
+        # Phase 1: wait for server automatic upload to WebDAV (no manual trigger).
+        upload_deadline = t_start + args.upload_timeout
+        last_status = 0
+        while time.monotonic() < upload_deadline:
+            status, content = webdav_get(webdav_cfg, remote_rel)
+            last_status = status
+            if status == 200 and token in content:
+                upload_s = time.monotonic() - t_start
+                break
+            time.sleep(args.poll_interval)
+
+        if upload_s is None:
+            failures.append(
+                f"upload timeout after {args.upload_timeout}s: WebDAV /{remote_rel} "
+                f"never served token {token} (last HTTP status={last_status})"
+            )
+
+        # Phase 2: wait for peer automatic download from WebDAV.
+        if upload_s is not None:
+            peer_canary = os.path.join(args.peer_vault_dir, args.canary_relpath.lstrip("/"))
+            dl_start = time.monotonic()
+            dl_deadline = dl_start + args.download_timeout
+            last_peer_err = ""
+            while time.monotonic() < dl_deadline:
+                try:
+                    res = subprocess.run(
+                        [
+                            "ssh",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ConnectTimeout=5",
+                            f"ryan@{args.peer_host}",
+                            "cat",
+                            peer_canary,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if res.returncode == 0 and token in res.stdout:
+                        download_s = time.monotonic() - dl_start
+                        break
+                    last_peer_err = res.stderr.strip() or f"token not found (rc={res.returncode})"
+                except Exception as exc:
+                    last_peer_err = str(exc)
+                time.sleep(args.poll_interval)
+
+            if download_s is None:
+                failures.append(
+                    f"download timeout after {args.download_timeout}s: {args.peer_host} "
+                    f"did not pull token {token} ({last_peer_err})"
+                )
+
+    # Phase 3: post-sync .obsidian/ integrity verification.
+    post_local_ok, post_local_errs, _ = check_obsidian_config_local(vault_dir)
+    if not post_local_ok:
+        failures.extend([f"post-check server: {e}" for e in post_local_errs])
+
+    post_peer_ok, post_peer_errs = check_obsidian_config_remote(args.peer_host, args.peer_vault_dir)
+    if not post_peer_ok:
+        failures.extend([f"post-check {e}" for e in post_peer_errs])
+
+    if failures:
+        diag = "\n".join([f"- {f}" for f in failures])
+        srv_stat = get_status_summary(vault_name)
+        peer_stat = get_status_summary(vault_name, args.peer_host)
+        alert_body = (
+            f"Obsidian E2E sync check FAILED (token={token}).\n\n"
+            f"Failures:\n{diag}\n\n"
+            f"Timings: upload_s={upload_s}, download_s={download_s}\n"
+            f"Diagnostics:\n- {srv_stat}\n- {peer_stat}\n"
+        )
+        if not args.no_alert:
+            try:
+                ntfy_cfg = load_ntfy_env(args.ntfy_env)
+                ok_ntfy, ntfy_msg = send_ntfy(
+                    ntfy_cfg,
+                    title="Obsidian E2E Sync Check FAILED",
+                    body=alert_body,
+                    priority="high",
+                    tags="warning,rotating_light",
+                )
+                alert_note = f"ntfy={ntfy_msg}" if ok_ntfy else f"ntfy_err={ntfy_msg}"
+            except Exception as exc:
+                alert_note = f"ntfy_err={exc}"
+        else:
+            alert_note = "ntfy=skipped"
+
+        summary = f"FAIL token={token} {alert_note} errors={'; '.join(failures)}"
+        append_log(summary)
+        print(summary, file=sys.stderr)
+        return 1
+
+    total_s = (upload_s or 0.0) + (download_s or 0.0)
+    summary = (
+        f"PASS token={token} upload={upload_s:.1f}s download={download_s:.1f}s "
+        f"total={total_s:.1f}s"
+    )
+    append_log(summary)
+    print(summary)
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(
+        prog="personal-obsidian-sync-check",
+        description="End-to-end Obsidian WebDAV automatic sync canary check with ntfy alerts.",
+    )
+    parser.add_argument("--vault-dir", default=os.path.expanduser("~/md"))
+    parser.add_argument("--canary-relpath", default="obsidian-sync-canary.md")
+    parser.add_argument("--peer-host", default="slappy")
+    parser.add_argument("--peer-vault-dir", default="/home/ryan/md")
+    parser.add_argument("--upload-timeout", type=int, default=420)
+    parser.add_argument("--download-timeout", type=int, default=420)
+    parser.add_argument("--poll-interval", type=int, default=15)
+    parser.add_argument("--ntfy-env", default=os.path.expanduser("~/.config/personal-dotfiles/ntfy.env"))
+    parser.add_argument("--test-alert", action="store_true", help="Send a test ntfy notification and exit")
+    parser.add_argument("--no-alert", action="store_true", help="Do not send ntfy alerts on failure")
+    return parser.parse_args()
+
+
+def main() -> int:
+    """CLI entrypoint."""
+    args = parse_args()
+    if args.test_alert:
+        ntfy_cfg = load_ntfy_env(args.ntfy_env)
+        ok, msg = send_ntfy(
+            ntfy_cfg,
+            title="Obsidian Sync Check Test Alert",
+            body=f"Test alert from {socket.gethostname()} verifying ntfy delivery for daily Obsidian sync checks.",
+            priority="low",
+            tags="white_check_mark",
+        )
+        print(f"test-alert ok={ok} detail={msg}")
+        return 0 if ok else 1
+    return run_canary_check(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

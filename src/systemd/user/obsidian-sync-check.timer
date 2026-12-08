@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Daily Obsidian E2E Sync Check
+
+[Timer]
+OnCalendar=*-*-* 07:15:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
