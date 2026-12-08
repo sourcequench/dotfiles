@@ -124,17 +124,19 @@ def check_obsidian_config_local(vault_dir: str) -> tuple[bool, list[str], dict[s
 def check_obsidian_config_remote(peer_host: str, peer_vault_dir: str) -> tuple[bool, list[str]]:
     """Check remote peer Obsidian vault config over SSH without printing secrets."""
     remote_code = (
-        "import json, os, sys; "
-        f"root = os.path.expanduser({peer_vault_dir!r}); "
-        f"req = {REQUIRED_OBSIDIAN_FILES!r}; "
-        "errs = [f'missing {r}' for r in req if not os.path.isfile(os.path.join(root, r))]; "
-        "dp = os.path.join(root, '.obsidian/plugins/remotely-save/data.json'); "
-        "\nif os.path.isfile(dp):\n"
-        "  d = json.load(open(dp));\n"
-        "  wd = d.get('webdav') or {};\n"
-        "  errs += [f'syncConfigDir={d.get(\"syncConfigDir\")!r}'] if d.get('syncConfigDir') is not False else [];\n"
-        "  errs += ['missing webdav creds'] if not (wd.get('address') and wd.get('username') and wd.get('password')) else [];\n"
-        "print(json.dumps(errs))"
+        "import json, os\n"
+        f"root = os.path.expanduser({peer_vault_dir!r})\n"
+        f"req = {REQUIRED_OBSIDIAN_FILES!r}\n"
+        "errs = [f'missing {r}' for r in req if not os.path.isfile(os.path.join(root, r))]\n"
+        "dp = os.path.join(root, '.obsidian/plugins/remotely-save/data.json')\n"
+        "if os.path.isfile(dp):\n"
+        "    d = json.load(open(dp))\n"
+        "    wd = d.get('webdav') or {}\n"
+        "    if d.get('syncConfigDir') is not False:\n"
+        "        errs.append(f'syncConfigDir={d.get(\"syncConfigDir\")!r}')\n"
+        "    if not (wd.get('address') and wd.get('username') and wd.get('password')):\n"
+        "        errs.append('missing webdav creds')\n"
+        "print(json.dumps(errs))\n"
     )
     try:
         res = subprocess.run(
@@ -146,9 +148,9 @@ def check_obsidian_config_remote(peer_host: str, peer_vault_dir: str) -> tuple[b
                 "ConnectTimeout=5",
                 f"ryan@{peer_host}",
                 "python3",
-                "-c",
-                remote_code,
+                "-",
             ],
+            input=remote_code,
             capture_output=True,
             text=True,
             timeout=20,
@@ -215,14 +217,24 @@ def get_status_summary(vault_name: str, peer_host: str | None = None) -> str:
     try:
         if peer_host:
             py = (
-                "import json,os,socket;"
-                "s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(15);"
-                "s.connect(os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}','.obsidian-cli.sock'));"
-                f"s.sendall((json.dumps({{'argv':['vault={vault_name}','eval',\"code=JSON.stringify(Array.from(document.querySelectorAll('.status-bar-item')).map(e=>e.textContent).filter(t=>/sync/i.test(t)))\"],'tty':False,'cwd':'/tmp'}})+'\\n').encode());"
-                "out=b'';\nwhile True:\n c=s.recv(4096);\n if not c: break\n out+=c\nprint(out.decode('utf-8','replace').strip())"
+                "import json, os, socket\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.settimeout(15)\n"
+                "s.connect(os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', '.obsidian-cli.sock'))\n"
+                "code = \"JSON.stringify(Array.from(document.querySelectorAll('.status-bar-item')).map(e => e.textContent).filter(t => /sync/i.test(t)))\"\n"
+                f"s.sendall((json.dumps({{'argv': ['vault={vault_name}', 'eval', f'code={{code}}'], 'tty': False, 'cwd': '/tmp'}}) + '\\n').encode())\n"
+                "out = b''\n"
+                "while True:\n"
+                "    c = s.recv(4096)\n"
+                "    if not c:\n"
+                "        break\n"
+                "    out += c\n"
+                "s.close()\n"
+                "print(out.decode('utf-8', 'replace').strip())\n"
             )
             sb = subprocess.run(
-                cmd_prefix + ["python3", "-c", py],
+                cmd_prefix + ["python3", "-"],
+                input=py,
                 capture_output=True,
                 text=True,
                 timeout=15,
